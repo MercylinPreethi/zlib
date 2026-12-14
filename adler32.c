@@ -115,13 +115,18 @@
 #define ADLER32_SIMD_DEF_MIN 32
 
 #include <tmmintrin.h>
+#include <immintrin.h>
 #if defined(_MSC_VER) && !defined(__clang__)
 #  include <intrin.h>
 #  define SSSE3_ATTR
+#  define AVX2_ATTR
 #else
 #  include <cpuid.h>
 #  define SSSE3_ATTR __attribute__((target("ssse3")))
+#  define AVX2_ATTR __attribute__((target("avx2")))
 #endif
+#define ADLER32_AVX2
+#define ADLER32_AVX2_MIN 64
 
 /* 16 ones then 16 zeros for masking the vector */
 local const unsigned char adler32_mask[32] = {
@@ -132,17 +137,33 @@ local const unsigned char adler32_mask[32] = {
 /* at this length or more, align to a 16-byte boundary */
 #define SSSE3_ALIGN 8192
 
-/* Return true if cpuid reports SSSE3. */
+/* Return 0 if cpuid does not report SSSE3, 1 if it reports SSSE3, or 2 if it
+   also reports AVX2 and the operating system saves the AVX registers. */
 local int adler32_simd_ask(void) {
 #if defined(_MSC_VER) && !defined(__clang__)
     int info[4];
 
     __cpuid(info, 1);
-    return (info[2] >> 9) & 1;
+    if (((info[2] >> 9) & 1) == 0)
+        return 0;
+    if ((info[2] & (1 << 27)) == 0 || (info[2] & (1 << 28)) == 0 ||
+        (_xgetbv(0) & 6) != 6)
+        return 1;
+    __cpuidex(info, 7, 0);
+    return (info[1] >> 5) & 1 ? 2 : 1;
 #else
-    unsigned a, b, c, d;
+    unsigned a, b, c, d, lo, hi;
 
-    return __get_cpuid(1, &a, &b, &c, &d) ? (int)((c >> 9) & 1) : 0;
+    if (!__get_cpuid(1, &a, &b, &c, &d) || ((c >> 9) & 1) == 0)
+        return 0;
+    if ((c & (1u << 27)) == 0 || (c & (1u << 28)) == 0)
+        return 1;
+    __asm__ __volatile__("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
+    if ((lo & 6) != 6)
+        return 1;
+    if (!__get_cpuid_count(7, 0, &a, &b, &c, &d))
+        return 1;
+    return (b >> 5) & 1 ? 2 : 1;
 #endif
 }
 
@@ -234,6 +255,74 @@ local uLong adler32_simd(uLong adler, const Bytef *buf, z_size_t len) {
         s1 += (unsigned)_mm_cvtsi128_si32(vs1);
         s2 += (unsigned)_mm_cvtsi128_si32(vs2);
         for (n &= 15; n; n--) {
+            s1 += *buf++;
+            s2 += s1;
+        }
+        MOD(s1);
+        MOD(s2);
+    }
+    return s1 | ((uLong)s2 << 16);
+}
+
+/*
+  The same computation as adler32_simd() with 32-byte chunks, two chunks per
+  loop. The weighted 16-bit sums of two chunks are at most 2 * 255 * 63, which
+  fits in a signed 16-bit lane, before being widened to 32 bits.
+ */
+AVX2_ATTR NOINLINE
+local uLong adler32_avx2(uLong adler, const Bytef *buf, z_size_t len) {
+    __m256i taps, ones, zero, vs1, vps, vs2, x0, x1, w;
+    __m128i a, b;
+    unsigned s1, s2;
+    z_size_t n, k;
+
+    taps = _mm256_setr_epi8(
+        32, 31, 30, 29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19, 18, 17,
+        16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1);
+    ones = _mm256_set1_epi16(1);
+    zero = _mm256_setzero_si256();
+    s1 = (unsigned)adler & 0xffff;
+    s2 = (unsigned)(adler >> 16);
+    while (len) {
+        n = len < NMAX ? len : NMAX;
+        len -= n;
+        s2 += s1 * (unsigned)(n & ~(z_size_t)31);
+        vs1 = _mm256_setzero_si256();
+        vps = _mm256_setzero_si256();
+        vs2 = _mm256_setzero_si256();
+        for (k = n >> 6; k; k--) {
+            x0 = _mm256_loadu_si256((const __m256i *)buf);
+            x1 = _mm256_loadu_si256((const __m256i *)(buf + 32));
+            buf += 64;
+            vps = _mm256_add_epi32(vps, vs1);
+            vs1 = _mm256_add_epi32(vs1, _mm256_sad_epu8(x0, zero));
+            vps = _mm256_add_epi32(vps, vs1);
+            vs1 = _mm256_add_epi32(vs1, _mm256_sad_epu8(x1, zero));
+            w = _mm256_add_epi16(_mm256_maddubs_epi16(x0, taps),
+                                 _mm256_maddubs_epi16(x1, taps));
+            vs2 = _mm256_add_epi32(vs2, _mm256_madd_epi16(w, ones));
+        }
+        if (n & 32) {
+            x0 = _mm256_loadu_si256((const __m256i *)buf);
+            buf += 32;
+            vps = _mm256_add_epi32(vps, vs1);
+            vs1 = _mm256_add_epi32(vs1, _mm256_sad_epu8(x0, zero));
+            vs2 = _mm256_add_epi32(vs2, _mm256_madd_epi16(
+                _mm256_maddubs_epi16(x0, taps), ones));
+        }
+
+        /* add up the lanes */
+        vs2 = _mm256_add_epi32(vs2, _mm256_slli_epi32(vps, 5));
+        a = _mm_add_epi32(_mm256_castsi256_si128(vs1),
+                          _mm256_extracti128_si256(vs1, 1));
+        b = _mm_add_epi32(_mm256_castsi256_si128(vs2),
+                          _mm256_extracti128_si256(vs2, 1));
+        a = _mm_add_epi32(a, _mm_shuffle_epi32(a, 0x4e));
+        b = _mm_add_epi32(b, _mm_shuffle_epi32(b, 0x4e));
+        b = _mm_add_epi32(b, _mm_shuffle_epi32(b, 0xb1));
+        s1 += (unsigned)_mm_cvtsi128_si32(a);
+        s2 += (unsigned)_mm_cvtsi128_si32(b);
+        for (n &= 31; n; n--) {
             s1 += *buf++;
             s2 += s1;
         }
@@ -799,13 +888,15 @@ local int adler32_simd_have(void) {
 
     known = ADLER32_GET();
     if (known == 0) {
-        known = adler32_simd_ask() ? 2 : 1;
+        known = adler32_simd_ask() + 1;
+        if (known > 3)
+            known = 3;
 #  ifdef Z_TEST_ADLER32_SIMD_ABSENT
         known = 1;
 #  endif
         ADLER32_SET(known);
     }
-    return known == 2;
+    return known >= 2;
 }
 #  define ADLER32_SIMD_HAVE() adler32_simd_have()
 #else
@@ -858,6 +949,10 @@ uLong ZEXPORT adler32_z(uLong adler, const Bytef *buf, z_size_t len) {
             adler -= BASE;
         if (sum2 >= BASE)
             sum2 -= BASE;
+#if defined(ADLER32_AVX2) && defined(ADLER32_SIMD_RT)
+        if (len >= ADLER32_AVX2_MIN && ADLER32_GET() == 3)
+            return adler32_avx2(adler | (sum2 << 16), buf, len);
+#endif
         return adler32_simd(adler | (sum2 << 16), buf, len);
     }
 #endif
