@@ -141,6 +141,20 @@ local TCONST static_tree_desc static_bl_desc =
  * Output a short LSB first on the stream.
  * IN assertion: there is enough room in pendingBuf.
  */
+#if Buf_size == 64
+#define put_bi_buf(s, w) { \
+    Bytef *put_ = s->pending_buf + s->pending; \
+    bi_buf_t w_ = (w); \
+    put_[0] = (Bytef)w_;         put_[1] = (Bytef)(w_ >> 8); \
+    put_[2] = (Bytef)(w_ >> 16); put_[3] = (Bytef)(w_ >> 24); \
+    put_[4] = (Bytef)(w_ >> 32); put_[5] = (Bytef)(w_ >> 40); \
+    put_[6] = (Bytef)(w_ >> 48); put_[7] = (Bytef)(w_ >> 56); \
+    s->pending += 8; \
+}
+#else
+#define put_bi_buf(s, w) put_short(s, w)
+#endif
+
 #define put_short(s, w) { \
     put_byte(s, (uch)((w) & 0xff)); \
     put_byte(s, (uch)((ush)(w) >> 8)); \
@@ -164,11 +178,7 @@ local unsigned bi_reverse(unsigned code, int len) {
  * Flush the bit buffer, keeping at most 7 bits in it.
  */
 local void bi_flush(deflate_state *s) {
-    if (s->bi_valid == 16) {
-        put_short(s, s->bi_buf);
-        s->bi_buf = 0;
-        s->bi_valid = 0;
-    } else if (s->bi_valid >= 8) {
+    while (s->bi_valid >= 8) {
         put_byte(s, (Byte)s->bi_buf);
         s->bi_buf >>= 8;
         s->bi_valid -= 8;
@@ -179,10 +189,12 @@ local void bi_flush(deflate_state *s) {
  * Flush the bit buffer and align the output on a byte boundary
  */
 local void bi_windup(deflate_state *s) {
-    if (s->bi_valid > 8) {
-        put_short(s, s->bi_buf);
-    } else if (s->bi_valid > 0) {
+    int valid = s->bi_valid;
+
+    while (valid > 0) {
         put_byte(s, (Byte)s->bi_buf);
+        s->bi_buf >>= 8;
+        valid -= 8;
     }
     s->bi_used = ((s->bi_valid - 1) & 7) + 1;
     s->bi_buf = 0;
@@ -260,13 +272,13 @@ local void send_bits(deflate_state *s, int value, int length) {
      * (16 - bi_valid) bits from value, leaving (width - (16 - bi_valid))
      * unused bits in value.
      */
-    if (s->bi_valid > (int)Buf_size - length) {
-        s->bi_buf |= (ush)value << s->bi_valid;
-        put_short(s, s->bi_buf);
-        s->bi_buf = (ush)value >> (Buf_size - s->bi_valid);
+    if (s->bi_valid >= (int)Buf_size - length) {
+        s->bi_buf |= (bi_buf_t)value << s->bi_valid;
+        put_bi_buf(s, s->bi_buf);
+        s->bi_buf = (bi_buf_t)value >> (Buf_size - s->bi_valid);
         s->bi_valid += length - Buf_size;
     } else {
-        s->bi_buf |= (ush)value << s->bi_valid;
+        s->bi_buf |= (bi_buf_t)value << s->bi_valid;
         s->bi_valid += length;
     }
 }
@@ -274,14 +286,14 @@ local void send_bits(deflate_state *s, int value, int length) {
 
 #define send_bits(s, value, length) \
 { int len = length;\
-  if (s->bi_valid > (int)Buf_size - len) {\
+  if (s->bi_valid >= (int)Buf_size - len) {\
     int val = (int)value;\
-    s->bi_buf |= (ush)val << s->bi_valid;\
-    put_short(s, s->bi_buf);\
-    s->bi_buf = (ush)val >> (Buf_size - s->bi_valid);\
+    s->bi_buf |= (bi_buf_t)val << s->bi_valid;\
+    put_bi_buf(s, s->bi_buf);\
+    s->bi_buf = (bi_buf_t)val >> (Buf_size - s->bi_valid);\
     s->bi_valid += len - Buf_size;\
   } else {\
-    s->bi_buf |= (ush)(value) << s->bi_valid;\
+    s->bi_buf |= (bi_buf_t)(value) << s->bi_valid;\
     s->bi_valid += len;\
   }\
 }

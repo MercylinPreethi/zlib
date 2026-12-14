@@ -52,8 +52,15 @@
 #define MAX_BITS 15
 /* All codes must not exceed MAX_BITS bits */
 
-#define Buf_size 16
-/* size of bit buffer in bi_buf */
+#ifdef Z_U8
+#  define Buf_size 64
+typedef Z_U8 bi_buf_t;
+#else
+#  define Buf_size 16
+typedef ush bi_buf_t;
+#endif
+/* size of bit buffer in bi_buf. With a 64-bit type, send_bits() stores eight
+   bytes at a time instead of two. */
 
 #define INIT_STATE    42    /* zlib header -> BUSY_STATE */
 #ifdef GZIP
@@ -263,7 +270,7 @@ typedef struct internal_state {
     ulg bits_sent;      /* bit length of compressed data sent mod 2^32 */
 #endif
 
-    ush bi_buf;
+    bi_buf_t bi_buf;
     /* Output buffer. bits are inserted starting at the bottom (least
      * significant bits).
      */
