@@ -66,8 +66,13 @@ if(ZLIB_BUILD_STATIC)
                 $<$<BOOL:${HAVE___ATTR__VIS_HIDDEN}>:HAVE_HIDDEN>)
     add_test(NAME zlib_examplestatic COMMAND zlib_examplestatic)
 
-    add_executable(minigzipstatic minigzip.c)
-    target_link_libraries(minigzipstatic ZLIB::ZLIBSTATIC)
+    add_executable(zlib_inflate_fast_roundtrip inflate_fast_roundtrip.c)
+    target_link_libraries(zlib_inflate_fast_roundtrip ZLIB::ZLIBSTATIC)
+    add_test(NAME zlib_inflate_fast_roundtrip
+             COMMAND zlib_inflate_fast_roundtrip)
+
+    add_executable(static_minigzip minigzip.c)
+    target_link_libraries(static_minigzip ZLIB::ZLIBSTATIC)
 
     if(${CMAKE_C_COMPILER_ID} STREQUAL "GNU" OR
        ${CMAKE_C_COMPILER_ID} STREQUAL "Clang")
